@@ -124,6 +124,10 @@ Overall: doc_exact 7/12 = 0.583, micro precision **1.000**, recall 0.778, F1
 every value it returned for a degraded page was one the page actually printed.
 What disappears is recall, and it disappears in ways that are worth naming.
 
+Every number in this section is the text layer exactly as `pypdf` returns it.
+The next section puts the same 12 documents through the text-layer repair that
+the failure below implied, and moves two rows of this table.
+
 **Two degradations are free.** `rotated` and `plain` produce the identical
 `pdf_lines()` output — rotation is a page attribute, and `pypdf` reads the
 content stream — so a rotated scan is not a threat model for this pipeline,
@@ -138,7 +142,8 @@ printed as `S u b t o t a l`, the vendor comes back as
 `S i e r r a C o m p o n e n t s L t d`, and `2/10 net 30` becomes
 `2 / 10 net 30`, which the schema pattern rejects. The money survives because
 `normalize_money` strips whitespace before matching. The F1 of 0.839 with
-0/2 exact is that split: three fields per document readable, six not.
+0/2 exact is that split: three fields per document readable, six not. This is
+the failure `src/reflow.py` now undoes.
 
 **A wrapped amount is read twice, wrongly.** In `wrapped-03` the subtotal is
 printed as `$4,062.` with `56` below it; the model returns `4062.00`, dropping
@@ -146,9 +151,9 @@ the continuation and padding a `.00`, while the total `4346.94` comes back
 correct. `4062.00 + 284.38 != 4346.94` fires the arithmetic check with
 `delta = -0.56`. Against the gold triple that is a false alarm — the document
 is self-consistent — and against the extracted triple it is precisely the right
-thing to say: the number is wrong. This is the one case in 12 where the check
+thing to say: the number was wrong. This is the one case in 12 where the check
 caught an error the model made, and it caught it because two independent
-readings disagreed.
+readings disagreed. The stitcher now hands the model `4,062.56` as one number.
 
 **The best answer gets withheld.** `wrapped-02` returns all nine fields
 correctly, and grounding flags `subtotal` and `total`, because no contiguous
@@ -163,6 +168,73 @@ the page, not the model, is the source of the doubt.
 substitute an empty string for a page it cannot read; a rasterised invoice
 needs OCR in front of this stage, and nothing here pretends otherwise.
 
+## Two degradations have an inverse
+
+Two of the six degradations destroy the *contiguity* of the text, not the text.
+The page still prints every glyph and every value; it prints them in a shape a
+reader that expects words and numbers cannot use, and both shapes are the
+deterministic inverse of what `synth/degrade.py` did:
+
+| degradation | what `pypdf` returns | what `read_lines` returns |
+| --- | --- | --- |
+| `spaced` | `S u b t o t a l £ 1 , 0 0 8 . 7 4` | `Subtotal £1,008.74` |
+| `wrapped` | `Subtotal €4,062.` then `56` on its own line | `Subtotal €4,062.56` |
+
+`src/reflow.py` applies both before retrieval. Neither function reads, computes
+or guesses a value; they undo a transformation of the page.
+
+The unspacing rule follows the generator: printed characters are joined by one
+space and a printed space becomes three, so a single space is dropped and any
+run of two or more becomes one space. That alone would still leave the junctions
+the PDF writer lost — it draws `Purchase order` and `PO-92559` as two strings,
+and a page with a space between every glyph loses the gap between them — so a
+lowercase word followed by an all-caps code, an uppercase letter, a digit or a
+currency mark gets its space back. All-caps identifiers are never split, which
+is why `INV-2025-3323` survives intact.
+
+The stitching rule is deliberately narrower: a line ending in digits plus `.` or
+`,`, followed by a line that is exactly two digits once its spaces are removed.
+Nothing else is merged, so a page printing `12.` and `345` on separate rows is
+left alone. The two repairs compose: a page that is letter-spaced *and* wrapped
+prints its continuation as `6 1`, and that is rejoined too.
+
+Re-run of the same 12 documents, same model, same commit except for the text
+layer:
+
+| configuration | docs exact | micro P | micro R | micro F1 | grounded | false arithmetic alarms | mean |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| text layer as printed (`extract_degraded.json`) | 7/12 (0.583) | 1.000 | 0.778 | 0.875 | 0.830 | 1 | 25 s |
+| + reflow (`extract_degraded_reflow.json`) | **10/12 (0.833)** | 1.000 | 0.833 | **0.909** | **1.000** | **0** | 17 s |
+
+`spaced` goes 0/2 exact → 2/2 and `wrapped` 1/2 → 2/2. Precision stays 1.000
+and recall stops at 0.833 because the two `no_text` pages hold all 18 remaining
+misses: every wrong cell left in the new run is a `null` on a page with no
+glyphs, which is the correct answer for this stage.
+
+Grounded reaching 1.000 is the quieter half. Before, `wrapped-02` returned nine
+correct values and grounding called two of them unsupported, because `415.61`
+was printed as `415.` and `61`; now every value the pipeline returns is one it
+can point at a line. And the arithmetic check stops firing on `wrapped-03`:
+with `4,062.56` read as one number, `subtotal + tax == total` agrees, so the
+single "false alarm" disappears — it was a right alarm about a number the
+broken line had corrupted.
+
+The contract that makes this safe is an identity, not an accuracy claim. On the
+21 clean documents, and on the `stamped`, `tiny`, `rotated` and `no_text` pages,
+`reflow` returns every line unchanged; the tests assert it line by line, because
+a repair that fires on a clean page would silently move numbers the clean corpus
+already reports. Measured in the text layer rather than in the score, the number
+of gold values that never appear as a contiguous token:
+
+| corpus | before | after |
+| --- | --- | --- |
+| degraded, 12 documents | 35 | 18 |
+| clean, 21 documents | 0 | 0 |
+
+The 18 that remain are the two `no_text` pages and they stay 18: rectangles
+instead of glyphs is an OCR problem, so this stage still answers `null` rather
+than inventing a reading.
+
 ## Limits
 
 - 21 documents with 9 fields is 189 field decisions, and one document is 4.8
@@ -174,6 +246,11 @@ needs OCR in front of this stage, and nothing here pretends otherwise.
   applied in isolation, not a photograph of a fax of a scan.
 - One model, one machine: `qwen2.5:3b`, CPU, 4k context, no GPU run.
 - No OCR, no tables spanning pages, no multi-currency documents.
+- The reflow repairs are layout-shaped, not OCR: they recover text the text
+  layer still contains, and a page where glyphs became rectangles gains nothing
+  from them. The unspacing rule fires on lines that are at least 80 % single
+  characters, so a deliberately letter-spaced heading would be unspaced too —
+  no such page is in the corpus, and a clean invoice is never touched.
 - Nothing reaches the network except `localhost:11434`.
 
 ## Run it
@@ -182,7 +259,7 @@ needs OCR in front of this stage, and nothing here pretends otherwise.
 python -m venv venv
 venv\Scripts\activate            # source venv/bin/activate elsewhere
 pip install -r requirements.txt
-pytest -q                        # 48 tests: writer, corpus, normalisation, schema, retrieval, grounding, degradation
+pytest -q                        # 60 tests: writer, corpus, normalisation, schema, retrieval, grounding, degradation, reflow
 
 ollama serve                     # another terminal
 ollama pull qwen2.5:3b
@@ -192,8 +269,13 @@ python eval\run_eval.py --out eval\reports\extract.json
 python eval\run_eval.py --repairs 0 --out eval\reports\extract_norepair.json
 
 python -c "from pathlib import Path; from synth.degrade import build_degraded_corpus; build_degraded_corpus(Path('data/corpus_degraded'))"
-python eval\run_eval.py --corpus data\corpus_degraded --out eval\reports\extract_degraded.json
+python eval\run_eval.py --corpus data\corpus_degraded --out eval\reports\extract_degraded_reflow.json
 ```
+
+To reproduce the pre-repair row of the degraded table, check out the commit
+before `src/reflow.py` existed and run the same command with
+`--out eval\reports\extract_degraded.json`; that report is committed too, so the
+before-and-after can be compared without a checkout.
 
 Flags: `--model`, `--repairs N`, `--limit N`, `--corpus path`, `--out path`.
 Env: `PDF_MODEL`, `PDF_MAX_REPAIRS`.

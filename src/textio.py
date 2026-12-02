@@ -4,6 +4,8 @@ from pathlib import Path
 
 from pypdf import PdfReader
 
+from .reflow import reflow
+
 
 def pdf_lines(path: Path | str) -> list[str]:
     """Non-empty lines of a PDF's text layer, in page order."""
@@ -15,6 +17,16 @@ def pdf_lines(path: Path | str) -> list[str]:
             if stripped:
                 lines.append(stripped)
     return lines
+
+
+def read_lines(path: Path | str) -> list[str]:
+    """The text layer as the pipeline reads it: raw lines, then the reflow repairs.
+
+    ``pdf_lines`` stays raw on purpose: tests assert what the page prints before
+    any repair, and a repair that cannot be told apart from the page is a repair
+    nobody can audit.
+    """
+    return reflow(pdf_lines(path))
 
 
 def collapse(line: str) -> str:

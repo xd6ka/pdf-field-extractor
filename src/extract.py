@@ -13,7 +13,7 @@ from pathlib import Path
 from . import config, llm
 from .retrieve import document_view, evidence_for
 from .schema import FIELD_ORDER, SHAPES, arithmetic_check, normalize, validate
-from .textio import normalize_date, normalize_money, pdf_lines
+from .textio import normalize_date, normalize_money, read_lines
 
 SYSTEM = "You extract fields from invoices. You return JSON only, and null when a value is absent."
 
@@ -122,7 +122,7 @@ def extract(path: Path | str, *, model: str | None = None, repairs: int | None =
     """Extract one document. Returns values, validation, grounding and the trace."""
     model = model or config.MODEL
     max_repairs = config.MAX_REPAIRS if repairs is None else repairs
-    lines = pdf_lines(path)
+    lines = read_lines(path)
     raw, first = _first_pass(lines, model)
     values = {field: normalize(field, raw.get(field)) for field in FIELD_ORDER}
     errors = {field: validate(field, values[field]) for field in FIELD_ORDER}
